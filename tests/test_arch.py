@@ -66,6 +66,79 @@ def test_ssru_W_has_no_bias() -> None:
     assert cell.Wf.bias is not None
 
 
+def test_cached_decoder_cross_attention_matches_uncached(tiny_cfg: Config) -> None:
+    """Caching fixed encoder K/V must not change decoder-step results.
+
+    This exercises multiple decoder layers, recurrent states, and a padded
+    source mask rather than only the all-valid mask used by ``Translator``.
+    """
+    torch.manual_seed(0)
+    model = MarianSSRU(tiny_cfg).eval()
+    batch, source_len = 2, 5
+    encoder_out = torch.randn(batch, source_len, tiny_cfg.d_model)
+    src_mask = torch.tensor([[1, 1, 1, 1, 1], [1, 1, 1, 0, 0]])
+    attn_mask = (1.0 - src_mask).unsqueeze(1).unsqueeze(1) * -1e4
+    cached_kv = [
+        layer.prepare_cross_attention(encoder_out) for layer in model.decoder.layers
+    ]
+    uncached_state = [torch.zeros(batch, tiny_cfg.d_model) for _ in model.decoder.layers]
+    cached_state = [torch.zeros(batch, tiny_cfg.d_model) for _ in model.decoder.layers]
+
+    with torch.no_grad():
+        for _ in range(4):
+            step_input = torch.randn(batch, tiny_cfg.d_model)
+            uncached_x = step_input
+            cached_x = step_input
+            for i, layer in enumerate(model.decoder.layers):
+                uncached_x, uncached_state[i] = layer.step(
+                    uncached_x, encoder_out, attn_mask, uncached_state[i]
+                )
+                cached_x, cached_state[i] = layer.step(
+                    cached_x,
+                    encoder_out,
+                    attn_mask,
+                    cached_state[i],
+                    cross_kv=cached_kv[i],
+                )
+            torch.testing.assert_close(cached_x, uncached_x, rtol=0.0, atol=0.0)
+            for cached, uncached in zip(cached_state, uncached_state, strict=True):
+                torch.testing.assert_close(cached, uncached, rtol=0.0, atol=0.0)
+
+
+def test_cached_cross_attention_projects_keys_and_values_once(tiny_cfg: Config) -> None:
+    """A prepared cache must eliminate K/V projections from repeated steps."""
+    torch.manual_seed(0)
+    layer = MarianSSRU(tiny_cfg).eval().decoder.layers[0]
+    encoder_out = torch.randn(1, 4, tiny_cfg.d_model)
+    state = torch.zeros(1, tiny_cfg.d_model)
+    calls = {"key": 0, "value": 0}
+
+    def count_key(_module, _inputs, _output) -> None:
+        calls["key"] += 1
+
+    def count_value(_module, _inputs, _output) -> None:
+        calls["value"] += 1
+
+    key_hook = layer.cross_attn.k.register_forward_hook(count_key)
+    value_hook = layer.cross_attn.v.register_forward_hook(count_value)
+    try:
+        with torch.no_grad():
+            cached_kv = layer.prepare_cross_attention(encoder_out)
+            for _ in range(4):
+                _, state = layer.step(
+                    torch.randn(1, tiny_cfg.d_model),
+                    encoder_out,
+                    None,
+                    state,
+                    cross_kv=cached_kv,
+                )
+    finally:
+        key_hook.remove()
+        value_hook.remove()
+
+    assert calls == {"key": 1, "value": 1}
+
+
 # ---------------------------------------------------------------------------
 # Full model
 # ---------------------------------------------------------------------------
