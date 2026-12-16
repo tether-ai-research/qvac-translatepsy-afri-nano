@@ -65,6 +65,13 @@ class Translator:
         c_prev_per_layer = [
             encoder_out.new_zeros(1, d) for _ in range(self.model.cfg.dec_layers)
         ]
+        # The encoder output is fixed for the whole target sequence. Cache
+        # each layer's key/value projections so greedy decoding does not
+        # recompute them once per generated token.
+        cross_kv_per_layer = [
+            layer.prepare_cross_attention(encoder_out)
+            for layer in self.model.decoder.layers
+        ]
         out_ids: list[int] = []
         prev_token: int | None = None
 
@@ -83,7 +90,11 @@ class Translator:
             x_t = (tok_emb + pe).squeeze(1)
             for li, layer in enumerate(self.model.decoder.layers):
                 x_t, c_prev_per_layer[li] = layer.step(
-                    x_t, encoder_out, attn_mask, c_prev_per_layer[li]
+                    x_t,
+                    encoder_out,
+                    attn_mask,
+                    c_prev_per_layer[li],
+                    cross_kv=cross_kv_per_layer[li],
                 )
             logits = self.model.project(x_t.unsqueeze(1)).squeeze(1)
             nxt = int(logits.argmax(dim=-1).item())

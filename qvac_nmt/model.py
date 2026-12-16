@@ -115,6 +115,48 @@ class MultiHeadAttention(nn.Module):
         b, _, t, _ = x.shape
         return x.transpose(1, 2).contiguous().view(b, t, self.d_model)
 
+    def project_kv(
+        self, k_in: torch.Tensor, v_in: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project and split key/value inputs for later attention calls.
+
+        Cross-attention uses the encoder output as keys and values.  During
+        autoregressive decoding that output is constant, so callers can
+        compute this pair once and reuse it for every target token.
+        """
+        return self._split(self.k(k_in)), self._split(self.v(v_in))
+
+    def forward_with_kv(
+        self,
+        q_in: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Attend with pre-projected, split keys and values.
+
+        ``key`` and ``value`` must have the layout returned by
+        :meth:`project_kv`: ``[batch, heads, source_length, head_dim]``.
+        """
+        q = self._split(self.q(q_in))
+        return self._attend_projected(q, key, value, attn_mask)
+
+    def _attend_projected(
+        self,
+        q: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Apply attention after query/key/value projections."""
+        scale = 1.0 / math.sqrt(self.d_head)
+        scores = torch.matmul(q, key.transpose(-2, -1)) * scale
+        if attn_mask is not None:
+            scores = scores + attn_mask
+        attn = torch.softmax(scores, dim=-1)
+        out = torch.matmul(attn, value)
+        return self.o(self._merge(out))
+
     def forward(
         self,
         q_in: torch.Tensor,
@@ -122,16 +164,11 @@ class MultiHeadAttention(nn.Module):
         v_in: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        # Keep the historical Q -> K -> V projection order for the ordinary
+        # path; only callers with a prepared cache bypass the latter two.
         q = self._split(self.q(q_in))
-        k = self._split(self.k(k_in))
-        v = self._split(self.v(v_in))
-        scale = 1.0 / math.sqrt(self.d_head)
-        scores = torch.matmul(q, k.transpose(-2, -1)) * scale
-        if attn_mask is not None:
-            scores = scores + attn_mask
-        attn = torch.softmax(scores, dim=-1)
-        out = torch.matmul(attn, v)
-        return self.o(self._merge(out))
+        key, value = self.project_kv(k_in, v_in)
+        return self._attend_projected(q, key, value, attn_mask)
 
 
 class FFN(nn.Module):
@@ -257,16 +294,40 @@ class DecoderLayer(nn.Module):
         x = self.ffn_ln(x + self.ffn(x))
         return x, c_last
 
+    def prepare_cross_attention(
+        self, encoder_out: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project static encoder states for autoregressive cross-attention.
+
+        The returned tensors can be passed to :meth:`step` as ``cross_kv``.
+        They are specific to this layer because each layer has distinct key
+        and value projection weights.
+        """
+        return self.cross_attn.project_kv(encoder_out, encoder_out)
+
     def step(
         self,
         x_t: torch.Tensor,
         encoder_out: torch.Tensor,
         src_mask: torch.Tensor | None,
         c_prev: torch.Tensor,
+        cross_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run one decoder step.
+
+        ``cross_kv`` optionally supplies the result of
+        :meth:`prepare_cross_attention`. When omitted, this preserves the
+        existing behavior of projecting ``encoder_out`` for this step.
+        """
         h_t, c_t = self.rnn.step(x_t, c_prev)
         x_t = self.rnn_ln(x_t + h_t)
-        y = self.cross_attn(x_t.unsqueeze(1), encoder_out, encoder_out, src_mask)
+        if cross_kv is None:
+            y = self.cross_attn(x_t.unsqueeze(1), encoder_out, encoder_out, src_mask)
+        else:
+            key, value = cross_kv
+            y = self.cross_attn.forward_with_kv(
+                x_t.unsqueeze(1), key, value, src_mask
+            )
         x_t = self.cross_attn_ln(x_t + y.squeeze(1))
         x_t = self.ffn_ln(x_t + self.ffn(x_t))
         return x_t, c_t
